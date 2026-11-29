@@ -37,9 +37,10 @@ enum builtin find_builtin(const char *name);
 int parse_line(char *line, char **args);
 void builtin_cd(char **args);
 void builtin_help(void);
-void run_command(char **args);
+void run_command(char **args, bool run_background);
 void apply_redirections(char **args);
 int split_pipeline(char **args, char **cmds[]);
+void reap_background(void);
 
 //------------------------------main-------------------------//
 
@@ -59,11 +60,16 @@ int shell_loop(void)
     char line[MAX_LINE];  /* Memory reserved for the line the user types (up to 1024 chars). */
     char *args[MAX_ARGS]; /* An array of pointers. Each element will point to the
                            * start of one word inside 'line'. No text is copied. */
+    bool run_background = false;
+
+    int argc = 0;
 
     /* Main shell loop: prompt -> read -> respond -> repeat.
      * while (1) is an infinite loop; we leave it with 'break'. */
     while (1)
     {
+
+        reap_background();
 
         /* Show the prompt so the user knows the shell is ready. */
         printf("mysh> ");
@@ -88,8 +94,18 @@ int shell_loop(void)
 
         at_prompt = 0;
 
+        argc = parse_line(line, args);
+
+        run_background = (argc > 0 && strcmp(args[argc - 1], "&") == 0);
+
+        if (run_background)
+        {
+            args[argc - 1] = NULL;
+            argc--;
+        }
+
         /* If the user just pressed Enter, there are no words. Show a new prompt. */
-        if (parse_line(line, args) == 0)
+        if (argc == 0)
         {
             continue; /* skip the rest of the loop and start again */
         }
@@ -108,7 +124,7 @@ int shell_loop(void)
             break;
         }
 
-        run_command(args);
+        run_command(args, run_background);
     }
     return 0;
 }
@@ -127,7 +143,7 @@ void handle_signal(int sig)
         break;
 
     case SIGQUIT:
-        break;    
+        break;
     }
 }
 
@@ -205,30 +221,18 @@ void builtin_help(void)
 //-----------------------------------------------------------//
 
 /*
- * run_command - run one external command, or a pipeline of commands.
- *
- * Examples:
- *   "ls -la"                 -> 1 section, no pipes
- *   "ls | grep txt"          -> 2 sections, 1 pipe
- *   "a < in | b | c > out"   -> 3 sections, 2 pipes, plus file redirections
- *
- * How it works:
- *   1. split_pipeline() cuts args into sections at each "|".
- *   2. Each section runs in its own child process. All children run
- *      at the same time, connected by pipes.
- *   3. Pipes are created one at a time ("rolling"): the parent only
- *      carries the read end of the previous pipe (prev_read) to the
- *      next child.
- *   4. After all children are started, the parent waits for each one.
- *
- * File descriptor rules:
- *   - A child copies the pipe ends it needs onto fd 0 / fd 1 with
- *     dup2(), then closes every original pipe descriptor.
- *   - The parent closes its copies right after each fork. If any write
- *     end stayed open, the next reader would never see end-of-file,
- *     and the shell would hang.
+ * run_command - run one command or a pipeline, in the foreground or background.
+ *   - Splits the arguments into sections at each "|".
+ *   - Forks one child per section; all children run at the same time,
+ *     connected by pipes. Each child applies its own redirections.
+ *   - Background (&): children get their own process group (safe from
+ *     Ctrl+C) and read from /dev/null; the shell prints [bg] <pid>
+ *     and returns to the prompt without waiting.
+ *   - Foreground: the shell waits for every child, and prints a newline
+ *     if Ctrl+C stopped them.
  */
-void run_command(char **args)
+
+void run_command(char **args, bool run_background)
 {
     char **commands[MAX_ARGS]; /* start of each section's word list */
     pid_t pids[MAX_ARGS];      /* PID of each child, for waiting */
@@ -281,10 +285,27 @@ void run_command(char **args)
         {
             /* ===== CHILD: runs section i ===== */
 
-
             /* Children react to Ctrl+C and Ctrl+\ normally; only the shell ignores them. */
             signal(SIGINT, SIG_DFL);
             signal(SIGQUIT, SIG_DFL);
+
+            /* Background job: leave the terminal's foreground group, so
+             * Ctrl+C can't reach it, and read from /dev/null instead of
+             * the keyboard (unless a pipe or "<" provides input). */
+
+            if (run_background)
+            {
+                setpgid(0, 0);
+                if (prev_read == -1)
+                {
+                    int null_fd = open("/dev/null", O_RDONLY);
+                    if (null_fd >= 0)
+                    {
+                        dup2(null_fd, STDIN_FILENO);
+                        close(null_fd);
+                    }
+                }
+            }
 
             /* Pipe before me: read from it instead of the keyboard. */
             if (prev_read != -1)
@@ -313,6 +334,11 @@ void run_command(char **args)
 
         /* ===== PARENT ===== */
 
+        if (run_background)
+        {
+            setpgid(pid, pid); /* same as the child's setpgid(0, 0) */
+        }
+
         pids[started] = pid; /* CHANGE: was pids[i] */
         started++;
 
@@ -337,15 +363,27 @@ void run_command(char **args)
         close(prev_read);
     }
 
-    /* All children run at the same time; now wait for every one. */
-    for (int j = 0; j < started; j++)
+    /* Background: report the job and return to the prompt right away.
+     * Foreground: wait for every child before showing the next prompt. */
+    if (run_background)
     {
-        waitpid(pids[j], &status, 0);
-
-        if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGINT) && !child_killed)
+        if (started > 0)
         {
-            child_killed = true;
-            printf("\n");
+            /* Report the job and return to the prompt immediately. */
+            printf("[bg] %d\n", (int)pids[started - 1]);
+        }
+    }
+    else
+    {
+        for (int j = 0; j < started; j++)
+        {
+            waitpid(pids[j], &status, 0);
+
+            if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGINT) && !child_killed)
+            {
+                child_killed = true;
+                printf("\n");
+            }
         }
     }
 }
@@ -464,4 +502,16 @@ int split_pipeline(char **args, char **cmds[])
     }
 
     return n;
+}
+
+//---------------------------------------------------------------//
+
+void reap_background(void){
+    int status;
+    pid_t pid;
+
+    while((pid = waitpid(-1, &status, WNOHANG)) > 0)
+    {
+        printf("[done] %d\n", (int)pid);
+    }
 }
