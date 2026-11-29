@@ -18,6 +18,7 @@ how operating systems create processes, run programs, and manage input/output.
 - Pipelines with any number of commands: `ls -la | grep txt | sort -r`
 - Pipes and redirection combined: `cat < in.txt | grep word | wc -l > count.txt`
 - Clear error messages for unknown commands, missing files, and syntax errors
+- Background jobs: `sleep 10 &` runs without blocking the prompt; finished jobs are reported as `[done] <pid>`
 
 ## Example
 
@@ -88,6 +89,15 @@ foreground, including the shell itself. By default, that would kill the shell.
 - When a child is killed by Ctrl+C, the shell detects it with
   `WIFSIGNALED()` / `WTERMSIG()` and moves the prompt to a new line.
 
+### Background jobs
+A trailing `&` starts the command without waiting for it. Each background
+child moves into its own process group with `setpgid()`, so Ctrl+C in the
+terminal does not reach it, and reads from `/dev/null` instead of the keyboard.
+
+Finished children stay as zombies until the parent collects them. Before each
+prompt, `reap_background()` calls `waitpid(-1, &status, WNOHANG)` in a loop,
+collecting every finished job without blocking.
+
 ## Code structure
 
 | Function | Purpose |
@@ -100,6 +110,7 @@ foreground, including the shell itself. By default, that would kill the shell.
 | `run_command()` | Creates the pipes and children for each section, then waits |
 | `apply_redirections()` | Runs in each child: handles `<`, `>`, `>>` |
 | `handle_signal()` | Signal handler: fresh prompt on Ctrl+C, ignores Ctrl+\ in the shell |
+| `reap_background()` | Collects finished background jobs before each prompt |
 
 ## Build and run
 
@@ -117,7 +128,8 @@ gcc -Wall -o mysh mysh.c
 - [x] I/O redirection: `<`, `>`, `>>`
 - [x] Pipelines with any number of commands
 - [x] Signal handling (Ctrl+C)
-- [ ] background jobs (`&`)
+- [x] background jobs (`&`)
+- [ ] Reap background jobs immediately with a `SIGCHLD` handler
 - [ ] Command history
 
 ## Known limitations
@@ -126,6 +138,7 @@ gcc -Wall -o mysh mysh.c
 - Built-in commands do not work inside pipelines or with redirection
 - No quoting support yet (`echo "hello world"` is split into two words)
 - Arrow keys and command history are not supported yet
+- Finished background jobs are collected only before the next prompt, so they can briefly appear as zombies; a `SIGCHLD` handler is planned
 
 ## What I learned
 
