@@ -48,8 +48,12 @@ void reap_background(void);
  * Returns an exit code to the operating system: 0 = success. */
 int main(void)
 {
-    signal(SIGINT, handle_signal);
-    signal(SIGQUIT, handle_signal);
+    struct sigaction sa;
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
     return shell_loop();
 }
 //-----------------------------------------------------------//
@@ -379,7 +383,7 @@ void run_command(char **args, bool run_background)
         {
             waitpid(pids[j], &status, 0);
 
-            if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGINT) && !child_killed)
+            if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGINT || WTERMSIG(status) == SIGQUIT) && !child_killed)
             {
                 child_killed = true;
                 printf("\n");
@@ -506,11 +510,12 @@ int split_pipeline(char **args, char **cmds[])
 
 //---------------------------------------------------------------//
 
-void reap_background(void){
+void reap_background(void)
+{
     int status;
     pid_t pid;
 
-    while((pid = waitpid(-1, &status, WNOHANG)) > 0)
+    while ((pid = waitpid(-1, &status, WNOHANG)) > 0)
     {
         printf("[done] %d\n", (int)pid);
     }
