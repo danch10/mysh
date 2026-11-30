@@ -19,6 +19,7 @@ how operating systems create processes, run programs, and manage input/output.
 - Pipes and redirection combined: `cat < in.txt | grep word | wc -l > count.txt`
 - Clear error messages for unknown commands, missing files, and syntax errors
 - Background jobs: `sleep 10 &` runs without blocking the prompt; finished jobs are reported as `[done] <pid>`
+- Background jobs: `sleep 10 &` runs without blocking the prompt; finished jobs are collected immediately and reported as `[done] <pid>`
 
 ## Example
 
@@ -94,9 +95,15 @@ A trailing `&` starts the command without waiting for it. Each background
 child moves into its own process group with `setpgid()`, so Ctrl+C in the
 terminal does not reach it, and reads from `/dev/null` instead of the keyboard.
 
-Finished children stay as zombies until the parent collects them. Before each
-prompt, `reap_background()` calls `waitpid(-1, &status, WNOHANG)` in a loop,
-collecting every finished job without blocking.
+Finished children are collected immediately by a `SIGCHLD` handler, so no
+zombies are left behind. The handler only calls `waitpid(-1, NULL, WNOHANG)`
+and records the PIDs, since printing from a handler is unsafe.
+`report_done_jobs()` prints them just before the next prompt.
+
+While a foreground job runs, `SIGCHLD` is blocked with `sigprocmask()`, so the
+handler cannot collect a foreground child before the shell's own `waitpid()`.
+Signal handlers are installed with `sigaction()` and `SA_RESTART`, so a
+finishing job does not interrupt the user's typing.
 
 ## Code structure
 
@@ -111,6 +118,8 @@ collecting every finished job without blocking.
 | `apply_redirections()` | Runs in each child: handles `<`, `>`, `>>` |
 | `handle_signal()` | Signal handler: fresh prompt on Ctrl+C, ignores Ctrl+\ in the shell |
 | `reap_background()` | Collects finished background jobs before each prompt |
+| `handle_sigchld()` | SIGCHLD handler: collects finished children instantly |
+| `report_done_jobs()` | Prints finished background jobs before each prompt |
 
 ## Build and run
 
@@ -129,7 +138,7 @@ gcc -Wall -o mysh mysh.c
 - [x] Pipelines with any number of commands
 - [x] Signal handling (Ctrl+C)
 - [x] background jobs (`&`)
-- [ ] Reap background jobs immediately with a `SIGCHLD` handler
+- [x] Reap background jobs immediately with a `SIGCHLD` handler
 - [ ] Command history
 
 ## Known limitations
@@ -150,3 +159,4 @@ gcc -Wall -o mysh mysh.c
 - Safe string handling in C: buffer limits, `strtok`, and NULL-terminated lists
 - Structuring C code into small, single-purpose functions
 - How signals work, how to write a safe signal handler, and how children reset signals before `exec`
+- Blocking signals with `sigprocmask()` to avoid race conditions between a handler and the main code
