@@ -11,13 +11,17 @@
 #include <fcntl.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <errno.h>
 
 //----------------------constants-------------------//
 
 #define MAX_LINE 1024 /* Maximum length of one input line, in characters.*/
 #define MAX_ARGS 64   /* Maximum number of words in one command */
+#define MAX_DONE 64
 
 volatile sig_atomic_t at_prompt = 0;
+volatile sig_atomic_t done_count = 0;
+volatile pid_t done_pids[MAX_DONE];
 
 //----------------------enum------------------------//
 
@@ -40,7 +44,8 @@ void builtin_help(void);
 void run_command(char **args, bool run_background);
 void apply_redirections(char **args);
 int split_pipeline(char **args, char **cmds[]);
-void reap_background(void);
+void report_done_jobs(void);
+void handle_sigchld(int sig);
 
 //------------------------------main-------------------------//
 
@@ -48,8 +53,19 @@ void reap_background(void);
  * Returns an exit code to the operating system: 0 = success. */
 int main(void)
 {
-    signal(SIGINT, handle_signal);
-    signal(SIGQUIT, handle_signal);
+    struct sigaction sa_chld;
+    sa_chld.sa_handler = handle_sigchld;
+    sigemptyset(&sa_chld.sa_mask);
+    sa_chld.sa_flags = SA_RESTART | SA_NOCLDSTOP;
+    sigaction(SIGCHLD, &sa_chld, NULL);
+
+    struct sigaction sa;
+    sa.sa_handler = handle_signal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, NULL);
+    sigaction(SIGQUIT, &sa, NULL);
+
     return shell_loop();
 }
 //-----------------------------------------------------------//
@@ -69,7 +85,7 @@ int shell_loop(void)
     while (1)
     {
 
-        reap_background();
+        report_done_jobs();
 
         /* Show the prompt so the user knows the shell is ready. */
         printf("mysh> ");
@@ -249,6 +265,11 @@ void run_command(char **args, bool run_background)
         return;
     }
 
+    sigset_t block, old_mask;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);
+    sigprocmask(SIG_BLOCK, &block, &old_mask);
+
     int prev_read = -1; /* read end of the previous pipe; -1 = none */
     int started = 0;    /* CHANGE: children actually created */
 
@@ -379,13 +400,14 @@ void run_command(char **args, bool run_background)
         {
             waitpid(pids[j], &status, 0);
 
-            if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGINT) && !child_killed)
+            if (WIFSIGNALED(status) && (WTERMSIG(status) == SIGINT || WTERMSIG(status) == SIGQUIT) && !child_killed)
             {
                 child_killed = true;
                 printf("\n");
             }
         }
     }
+    sigprocmask(SIG_SETMASK, &old_mask, NULL);
 }
 
 //---------------------------------------------------------------//
@@ -506,12 +528,48 @@ int split_pipeline(char **args, char **cmds[])
 
 //---------------------------------------------------------------//
 
-void reap_background(void){
-    int status;
+void report_done_jobs(void)
+{
+    sigset_t block, old;
+    sigemptyset(&block);
+    sigaddset(&block, SIGCHLD);           /* a set holding just SIGCHLD */
+    sigprocmask(SIG_BLOCK, &block, &old); /* hold SIGCHLD for now */
+
+    for (int k = 0; k < done_count; k++)
+    {
+        printf("[done] %d\n", (int)done_pids[k]);
+    }
+    done_count = 0;
+
+    sigprocmask(SIG_SETMASK, &old, NULL); /* restore: deliver anything held */
+}
+
+//---------------------------------------------------------------//
+
+/*
+ * report_done_jobs - print "[done] <pid>" for background jobs that finished.
+ * The SIGCHLD handler only collects children and records their PIDs,
+ * because printing from a handler is unsafe and could land in the middle
+ * of the user's typing. Reporting happens here instead, just before the
+ * prompt. Kept as its own function because it touches data shared with
+ * the handler: SIGCHLD is blocked while the list is read and cleared,
+ * so no finished job can be lost.
+ */
+
+void handle_sigchld(int sig)
+{
+
+    (void)sig;
+    int saved_errno = errno;
     pid_t pid;
 
-    while((pid = waitpid(-1, &status, WNOHANG)) > 0)
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0)
     {
-        printf("[done] %d\n", (int)pid);
+        if (done_count < MAX_DONE)
+        {
+            done_pids[done_count] = pid;
+            done_count++;
+        }
     }
+    errno = saved_errno;
 }
